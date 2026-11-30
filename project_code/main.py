@@ -18,6 +18,8 @@ from .utils.task_parsing import Task, Task1, Task2, Task3, Task4, parse_testcase
 from .utils.formula_parsing import parse as parse_formula, Formula
 
 from .deeppoly import verify_label
+import torch.nn.functional as F
+from .encoder.similarity_region.batch import build_batch_region
 
 DEVICE = "cpu"
 # Verification tolerance: verified iff every Box Face margin is at most this.
@@ -186,6 +188,22 @@ def task3(
     return verify_label(network, label, lb, ub, 0.8 * spec.general_info.time)
 
 
+def pgd_attack(network, X, y, region, steps=5):
+    lb = region.x_lb[:, 0]
+    ub = region.x_ub[:, 0]
+    step_size = 1.25 * (ub - lb) / steps
+
+    # random start
+    x_adv = lb + torch.rand_like(X) * (ub - lb)
+    for _ in range(steps):
+        x_adv.requires_grad_(True)
+        loss = F.cross_entropy(network(x_adv), y)
+        (grad,) = torch.autograd.grad(loss, x_adv)
+        x_adv = x_adv.detach() + step_size * grad.sign()
+        x_adv = torch.max(torch.min(x_adv, ub), lb)
+
+    return x_adv
+
 def task4(
     spec: Task4,
 ) -> nn.Module:
@@ -216,8 +234,38 @@ def task4(
     # such that after training the model achieves higher than target_accuracy_clean on clean samples
     # and higher than target_accuracy_adv on adversarial samples generated within the perturbation bounds specified by formula.
 
-    trained_model = base_model  # Replace with actual trained model
-    return trained_model
+    classifier = get_network(
+        spec.classifier.descriptor,
+        in_dim=50,
+        num_class=2,
+        weight_path=spec.classifier.weight_path,
+        device=DEVICE,
+    )
+
+    for param in classifier.parameters():
+        param.requires_grad_(False)
+    network = nn.Sequential(*base_model, *classifier)
+
+    X = torch.tensor(X, dtype=torch.float32)
+    y = torch.tensor(y).long()
+    optimizer = torch.optim.Adam(base_model.parameters(), lr=1e-3)
+
+    for epoch in range(10):
+        for batch in torch.randperm(len(X)).split(128):
+            x_batch = X[batch]
+            y_batch = y[batch]
+            region = build_batch_region(formula, x_batch, continuous_features, categorical_features)
+            x_adv = pgd_attack(network, x_batch, y_batch, region)
+
+            clean_loss = F.cross_entropy(network(x_batch), y_batch)
+            adv_loss = F.cross_entropy(network(x_adv), y_batch)
+            loss = 0.5 * clean_loss + 0.5 * adv_loss
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+    return base_model
 
 
 def main():
