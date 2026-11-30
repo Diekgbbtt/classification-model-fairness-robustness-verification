@@ -269,8 +269,7 @@ def deeppoly(ops, in_lb, in_ub):
 def task2(
     spec: Task2,
 ) -> bool:
-     
-    start = time.time()
+
     in_dim = spec.input.latent_dim
     latent_lb = torch.tensor(spec.input.box_lower, dtype=torch.float32, device=DEVICE)
     latent_ub = torch.tensor(spec.input.box_upper, dtype=torch.float32, device=DEVICE)
@@ -291,7 +290,14 @@ def task2(
     # (1) We can VERIFY that it will always return a consistent label -> return true
     # (2) We cannot verify that a consistent label will be returned -> return false
 
+    return verify_label(classifier, center_label, latent_lb, latent_ub, 0.8 * spec.general_info.time)
+
+
+def verify_label(classifier, center_label, latent_lb, latent_ub, time_limit):
+    start = time.time()
+
     with torch.no_grad():
+        # Box intervals
         hidden_lb, hidden_ub = interval_bounds(list(classifier)[:-1], latent_lb.double(), latent_ub.double())
         last = list(classifier)[-1]
         
@@ -304,11 +310,12 @@ def task2(
         lower_bound = (pos_weights @ hidden_lb  + neg_weights @ hidden_ub + bias).item()
         if lower_bound > 1e-6:
             return True
-        
+
+        # DeepPoly with splitting
         ops = flatten(list(classifier)[:-1])
         ops.append(("linear", weight.unsqueeze(0), bias.unsqueeze(0)))  
     
-        time_left = 0.8 * spec.general_info.time - (time.time() - start)
+        time_left = time_limit - (time.time() - start)
 
         boxes = [(latent_lb.double(), latent_ub.double())]
         while boxes:
