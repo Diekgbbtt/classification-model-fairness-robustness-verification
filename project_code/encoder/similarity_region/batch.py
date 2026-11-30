@@ -1,0 +1,226 @@
+from collections.abc import Sequence
+from dataclasses import dataclass
+import math
+
+import torch
+
+from project_code.encoder.output.protocol import (
+    STRICT_MARGIN_TAU,
+    _enumerate_guard_assignments,
+)
+from project_code.encoder.similarity_region.compiler import compile_region
+from project_code.encoder.similarity_region.region import (
+    BoundClause,
+    GuardId,
+    NormBudget,
+)
+from project_code.utils.formula_parsing import Formula, parse as parse_formula
+
+_PROBE_M = 1e6
+_PROBE_HALF = 5e5
+
+
+@dataclass(frozen=True)
+class BatchRegion:
+    x_orig: torch.Tensor
+    x_lb: torch.Tensor
+    x_ub: torch.Tensor
+    feasible: torch.Tensor
+    free_cat_blocks: tuple[tuple[tuple[int, ...], ...], ...]
+    budgets: tuple[tuple[NormBudget, ...], ...]
+
+    def __getitem__(self, idx) -> "BatchRegion":
+        return BatchRegion(
+            x_orig=self.x_orig[idx],
+            x_lb=self.x_lb[idx],
+            x_ub=self.x_ub[idx],
+            feasible=self.feasible[idx],
+            free_cat_blocks=self.free_cat_blocks,
+            budgets=self.budgets,
+        )
+
+
+def _clause_map(
+    clauses: Sequence[BoundClause],
+    active: frozenset[GuardId],
+    n: int,
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    non_strict_lb = [-math.inf] * n
+    non_strict_ub = [math.inf] * n
+    strict_lb = [-math.inf] * n
+    strict_ub = [math.inf] * n
+
+    for c in clauses:
+        if c.guards and not (set(c.guards) <= active):
+            continue
+        i = c.index
+        if c.closed_strict:
+            if c.lb is not None:
+                strict_lb[i] = max(strict_lb[i], c.lb + STRICT_MARGIN_TAU)
+            if c.ub is not None:
+                strict_ub[i] = min(strict_ub[i], c.ub - STRICT_MARGIN_TAU)
+        else:
+            if c.lb is not None:
+                non_strict_lb[i] = max(non_strict_lb[i], c.lb)
+            if c.ub is not None:
+                non_strict_ub[i] = min(non_strict_ub[i], c.ub)
+
+    return non_strict_lb, non_strict_ub, strict_lb, strict_ub
+
+
+def build_batch_region(
+    formula: Formula | str,
+    X: torch.Tensor,
+    continuous_features: Sequence[int],
+    categorical_features: Sequence[Sequence[int]],
+) -> BatchRegion:
+    if X.ndim != 2:
+        raise ValueError(f"X must be a 2D tensor [B, N], got shape {tuple(X.shape)}")
+    bsz, n = X.shape
+    device = X.device
+    dtype = X.dtype
+
+    ast = parse_formula(formula) if isinstance(formula, str) else formula
+    r_plus = compile_region(ast, [_PROBE_M] * n, continuous_features, categorical_features)
+    r_minus = compile_region(ast, [-_PROBE_M] * n, continuous_features, categorical_features)
+
+    cat_blocks = r_plus.categorical_blocks
+    cat_set = {i for block in cat_blocks for i in block}
+    active_branches = _enumerate_guard_assignments(r_plus)
+    k_count = len(active_branches)
+
+    rel_lb = torch.full((1, k_count, n), -math.inf, dtype=dtype, device=device)
+    rel_ub = torch.full((1, k_count, n), math.inf, dtype=dtype, device=device)
+    abs_lb = torch.full((1, k_count, n), -math.inf, dtype=dtype, device=device)
+    abs_ub = torch.full((1, k_count, n), math.inf, dtype=dtype, device=device)
+
+    free_cat_per_branch: list[tuple[tuple[int, ...], ...]] = []
+    budgets_per_branch: list[tuple[NormBudget, ...]] = []
+
+    for k, active in enumerate(active_branches):
+        ns_lb_p, ns_ub_p, st_lb, st_ub = _clause_map(r_plus.bound_clauses, active, n)
+        ns_lb_m, ns_ub_m, _, _ = _clause_map(r_minus.bound_clauses, active, n)
+
+        pinned_indices: set[int] = set()
+        for i in range(n):
+            if ns_lb_p[i] > _PROBE_HALF:
+                eps_l = _PROBE_M - ns_lb_p[i]
+                rel_lb[0, k, i] = -eps_l
+            else:
+                eps_l = math.inf
+
+            if ns_ub_m[i] < -_PROBE_HALF:
+                eps_u = ns_ub_m[i] + _PROBE_M
+                rel_ub[0, k, i] = eps_u
+            else:
+                eps_u = math.inf
+
+            if abs(eps_l) <= 1e-12 and abs(eps_u) <= 1e-12:
+                pinned_indices.add(i)
+
+            a_lb = ns_lb_m[i] if ns_lb_m[i] > -_PROBE_HALF else -math.inf
+            a_ub = ns_ub_p[i] if ns_ub_p[i] < _PROBE_HALF else math.inf
+            a_lb = max(a_lb, st_lb[i])
+            a_ub = min(a_ub, st_ub[i])
+
+            if i in cat_set and i not in pinned_indices:
+                a_lb = max(a_lb, 0.0)
+                a_ub = min(a_ub, 1.0)
+
+            abs_lb[0, k, i] = a_lb
+            abs_ub[0, k, i] = a_ub
+
+        branch_free_blocks = tuple(
+            block for block in cat_blocks if any(i not in pinned_indices for i in block)
+        )
+        free_cat_per_branch.append(branch_free_blocks)
+
+        branch_budgets = tuple(
+            b for b in r_plus.norm_budgets if not b.guards or set(b.guards) <= active
+        )
+        budgets_per_branch.append(branch_budgets)
+
+    x_exp = X.unsqueeze(1)
+    x_lb = torch.maximum(x_exp + rel_lb, abs_lb)
+    x_ub = torch.minimum(x_exp + rel_ub, abs_ub)
+
+    feasible = (x_lb <= x_ub + 1e-7).all(dim=-1)
+    # Collapse numerical noise when pinned bounds match within float32 tolerance
+    x_lb = torch.minimum(x_lb, x_ub)
+
+    if not torch.all(feasible):
+        infeasible_mask = (~feasible).unsqueeze(-1).expand_as(x_lb)
+        x_orig_broad = x_exp.expand_as(x_lb)
+        x_lb = torch.where(infeasible_mask, x_orig_broad, x_lb)
+        x_ub = torch.where(infeasible_mask, x_orig_broad, x_ub)
+
+    return BatchRegion(
+        x_orig=X,
+        x_lb=x_lb,
+        x_ub=x_ub,
+        feasible=feasible,
+        free_cat_blocks=tuple(free_cat_per_branch),
+        budgets=tuple(budgets_per_branch),
+    )
+
+
+def _project_simplex(v: torch.Tensor, s: float = 1.0) -> torch.Tensor:
+    """Euclidean projection of last dimension onto the probability simplex of radius s."""
+    u, _ = torch.sort(v, dim=-1, descending=True)
+    cssv = torch.cumsum(u, dim=-1) - s
+    ind = torch.arange(1, v.shape[-1] + 1, device=v.device, dtype=v.dtype)
+    cond = u - cssv / ind > 0
+    rho = cond.to(torch.int64).sum(dim=-1, keepdim=True)
+    theta = torch.gather(cssv, -1, rho - 1) / rho.to(v.dtype)
+    return torch.clamp(v - theta, min=0.0)
+
+
+def _project_l1_ball(delta: torch.Tensor, eps: float) -> torch.Tensor:
+    if eps <= 0.0:
+        return torch.zeros_like(delta)
+    abs_d = delta.abs()
+    exceed = abs_d.sum(dim=-1, keepdim=True) > eps
+    if not torch.any(exceed):
+        return delta
+    projected_mag = _project_simplex(abs_d, s=eps)
+    return torch.where(exceed, delta.sign() * projected_mag, delta)
+
+
+def _project_l2_ball(delta: torch.Tensor, eps: float) -> torch.Tensor:
+    if eps <= 0.0:
+        return torch.zeros_like(delta)
+    norm = torch.linalg.vector_norm(delta, ord=2, dim=-1, keepdim=True)
+    scale = torch.clamp(eps / norm.clamp(min=1e-12), max=1.0)
+    return delta * scale
+
+
+def project_to_region(
+    x_cand: torch.Tensor,
+    region: BatchRegion,
+    snap_categoricals: bool = False,
+) -> torch.Tensor:
+    out = x_cand.clone()
+    for k, budgets in enumerate(region.budgets):
+        for b in budgets:
+            idx = list(b.indices)
+            orig_slice = region.x_orig[:, idx]
+            delta = out[:, k, idx] - orig_slice
+            if b.p == 1.0:
+                delta = _project_l1_ball(delta, b.epsilon)
+            else:
+                delta = _project_l2_ball(delta, b.epsilon)
+            out[:, k, idx] = orig_slice + delta
+
+    out = torch.clamp(out, region.x_lb, region.x_ub)
+
+    for k, blocks in enumerate(region.free_cat_blocks):
+        for block in blocks:
+            idx = list(block)
+            raw_slice = x_cand[:, k, idx]
+            if snap_categoricals:
+                best = raw_slice.argmax(dim=-1, keepdim=True)
+                snapped = torch.zeros_like(raw_slice).scatter_(-1, best, 1.0)
+                out[:, k, idx] = snapped
+            else:
+                out[:, k, idx] = _project_simplex(raw_slice, s=1.0)
+    return torch.clamp(out, region.x_lb, region.x_ub)
