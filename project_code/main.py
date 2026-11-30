@@ -19,7 +19,7 @@ from .utils.formula_parsing import parse as parse_formula, Formula
 
 from .deeppoly import verify_label
 import torch.nn.functional as F
-from .encoder.similarity_region.batch import build_batch_region
+from .encoder.similarity_region.batch import build_batch_region, project_to_region
 
 DEVICE = "cpu"
 # Verification tolerance: verified iff every Box Face margin is at most this.
@@ -189,20 +189,31 @@ def task3(
 
 
 def pgd_attack(network, X, y, region, steps=5):
-    lb = region.x_lb[:, 0]
-    ub = region.x_ub[:, 0]
+    lb = region.x_lb
+    ub = region.x_ub
     step_size = 1.25 * (ub - lb) / steps
 
+    n_branches = lb.shape[1]
+    y_branches = y.repeat_interleave(n_branches)
+
     # random start
-    x_adv = lb + torch.rand_like(X) * (ub - lb)
-    for _ in range(steps):
+    x_adv = lb + torch.rand_like(lb) * (ub - lb)
+    x_adv = project_to_region(x_adv, region)
+    for i in range(steps):
         x_adv.requires_grad_(True)
-        loss = F.cross_entropy(network(x_adv), y)
+        loss = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches)
         (grad,) = torch.autograd.grad(loss, x_adv)
         x_adv = x_adv.detach() + step_size * grad.sign()
-        x_adv = torch.max(torch.min(x_adv, ub), lb)
+        x_adv = project_to_region(x_adv, region, snap_categoricals=(i == steps - 1))
 
-    return x_adv
+    # keep the branch with the highest loss 
+    with torch.no_grad():
+        losses = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches, reduction="none")
+    losses = losses.reshape(len(X), n_branches)
+    losses = losses.masked_fill(~region.feasible, -float("inf"))
+    worst = x_adv[torch.arange(len(X)), losses.argmax(dim=1)]
+
+    return worst
 
 def task4(
     spec: Task4,
