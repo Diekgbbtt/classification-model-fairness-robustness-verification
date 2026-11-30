@@ -378,7 +378,16 @@ def task3(
     # (1) We can VERIFY that it will always return a consistent label -> return true
     # (2) We cannot verify that a consistent label will be returned -> return false
 
-    return False
+    network = nn.Sequential(*encoder, *classifier)
+    region = compile_region(formula, spec.input.input, continuous_features, categorical_features)
+    bounds = region.global_bounds()
+    lb = torch.tensor([bound[0] for bound in bounds], dtype=torch.float64)
+    ub = torch.tensor([bound[1] for bound in bounds], dtype=torch.float64)
+
+    with torch.no_grad():
+        label = network(input_x.unsqueeze(0)).argmax().item()
+
+    return verify_label(network, label, lb, ub, 0.8 * spec.general_info.time)
 
 
 def task4(
