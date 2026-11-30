@@ -190,17 +190,38 @@ def relu_lines(lb, ub):
     return lb_s, lb_i, ub_s, ub_i
 
 def gelu_lines(lb, ub):
-    # simplified for now
     gelu = nn.GELU(approximate="tanh")
-    g_l = gelu(lb)
-    g_u = gelu(ub)
+    width = (ub - lb).clamp(min=1e-12)
 
-    contains_min = (lb <= GELU_ARGMIN) & (ub >= GELU_ARGMIN)
-    low = torch.minimum(g_l, g_u)
-    low[contains_min] = GELU_MIN - 1e-6
-    high = torch.maximum(g_l, g_u)
-    zero = torch.zeros_like(lb)
-    return zero, low, zero, high
+    # chose 200 sample points per neuron
+    t = torch.linspace(0, 1, 200, dtype=torch.float64)
+    xs = lb.unsqueeze(1) + width.unsqueeze(1) * t
+    gs = gelu(xs)
+    
+    # chose 1 > second derivative of GELU
+    slack = 1.0 * (width / (200 - 1)) ** 2 / 8 + 1e-9
+    
+    mid = (lb + ub) / 2
+    mid = mid.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        (tangent,) = torch.autograd.grad(nn.GELU(approximate="tanh")(mid).sum(), mid)
+    diff = gs - tangent.unsqueeze(1) * xs
+    tangent_lb_i = diff.min(dim=1).values - slack   # shifted down until below the curve
+    tangent_ub_i = diff.max(dim=1).values + slack
+
+    chord = (gelu(ub) - gelu(lb)) / width
+    diff = gs - chord.unsqueeze(1) * xs
+    chord_lb_i = diff.min(dim=1).values - slack  
+    chord_ub_i = diff.max(dim=1).values + slack
+
+    # keep the candidate that is closer to the curve at the midpoint
+    tangent_lower_better = tangent * mid + tangent_lb_i > chord * mid + chord_lb_i
+    tangent_upper_better = tangent * mid + tangent_ub_i < chord * mid + chord_ub_i
+    lb_s = torch.where(tangent_lower_better, tangent, chord)
+    lb_i = torch.where(tangent_lower_better, tangent_lb_i, chord_lb_i)
+    ub_s = torch.where(tangent_upper_better, tangent, chord)
+    ub_i = torch.where(tangent_upper_better, tangent_ub_i, chord_ub_i)
+    return lb_s, lb_i, ub_s, ub_i
 
 
 def backsubstitute(ops, lines, A, c, in_lb, in_ub, lower):
