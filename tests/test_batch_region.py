@@ -166,6 +166,58 @@ def test_project_to_region_simplex_and_one_hot_categorical_projection():
     assert torch.allclose(proj_snap, expected_snap, atol=1e-6)
 
 
+def test_partial_categorical_pin_and_categorical_thresholds_preserve_one_hot_and_simplex():
+    from project_code.utils.formula_parsing import parse as parse_formula
+    from project_code.utils.point_check import formula_holds
+
+    # 1. Partial pin x[2:3] = x_orig[2:3] on block [2, 3] with x_orig[2:4] = [1, 0]
+    # and on 3-category block [4, 5, 6] with x[4:5] = x_orig[4:5] where x_orig[4:7] = [0, 1, 0]
+    formula_partial = (
+        "(||x[0:2] - x_orig[0:2]||_inf <= 0.5) ∧ "
+        "x[2:3] = x_orig[2:3] ∧ x[4:5] = x_orig[4:5]"
+    )
+    X = torch.tensor([[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]], dtype=torch.float32)
+    region = build_batch_region(formula_partial, X, [0, 1], [[2, 3], [4, 5, 6]])
+    assert torch.equal(region.feasible, torch.tensor([[True]]))
+
+    # Candidate prefers forbidden categories x[3]=1.0 and x[4]=10.0
+    cand = torch.tensor([[[0.2, -0.1, 0.0, 1.0, 10.0, 0.2, 0.8]]], dtype=torch.float32)
+    relax = project_to_region(cand, region, snap_categoricals=False)
+    snap = project_to_region(cand, region, snap_categoricals=True)
+
+    # Block [2, 3] must stay [1, 0]; block [4, 5, 6] must zero out index 4 and project [5, 6]
+    assert torch.allclose(relax[0, 0, 2:4], torch.tensor([1.0, 0.0]), atol=1e-6)
+    assert torch.allclose(relax[0, 0, 4:7], torch.tensor([0.0, 0.2, 0.8]), atol=1e-6)
+    assert torch.allclose(snap[0, 0, 2:4], torch.tensor([1.0, 0.0]), atol=1e-6)
+    assert torch.allclose(snap[0, 0, 4:7], torch.tensor([0.0, 0.0, 1.0]), atol=1e-6)
+    assert formula_holds(parse_formula(formula_partial), tuple(snap[0, 0].tolist()), tuple(X[0].tolist()))
+
+    # 2. Categorical threshold x[2] >= 0.5 and constant equality x[2] = 1 on block [2, 3]
+    for formula_cat in [
+        "(||x[0:2] - x_orig[0:2]||_inf <= 0.5) ∧ x[2] >= 0.5",
+        "(||x[0:2] - x_orig[0:2]||_inf <= 0.5) ∧ x[2] = 1",
+    ]:
+        X_cat = torch.tensor([[0.0, 0.0, 1.0, 0.0]], dtype=torch.float32)
+        reg_cat = build_batch_region(formula_cat, X_cat, [0, 1], [[2, 3]])
+        assert torch.equal(reg_cat.feasible, torch.tensor([[True]]))
+        cand_cat = torch.tensor([[[0.1, 0.1, -1.0, 5.0]]], dtype=torch.float32)
+        snap_cat = project_to_region(cand_cat, reg_cat, snap_categoricals=True)
+        assert torch.allclose(snap_cat[0, 0, 2:4], torch.tensor([1.0, 0.0]), atol=1e-6)
+        assert formula_holds(parse_formula(formula_cat), tuple(snap_cat[0, 0].tolist()), tuple(X_cat[0].tolist()))
+
+    # 3. Mutually exclusive categorical thresholds x[2] >= 0.6 and x[3] >= 0.6 -> branch infeasible
+    formula_infeas = (
+        "(||x[0:2] - x_orig[0:2]||_inf <= 0.5) ∧ "
+        "((x[2] >= 0.6 ∧ x[3] >= 0.6) ∨ ||x[0:2] - x_orig[0:2]||_inf <= 0.2)"
+    )
+    X_inf = torch.tensor([[0.0, 0.0, 1.0, 0.0]], dtype=torch.float32)
+    reg_inf = build_batch_region(formula_infeas, X_inf, [0, 1], [[2, 3]])
+    assert torch.equal(reg_inf.feasible, torch.tensor([[False, True]]))
+    assert torch.allclose(reg_inf.x_lb[0, 0], X_inf[0], atol=1e-6)
+    assert torch.allclose(reg_inf.x_ub[0, 0], X_inf[0], atol=1e-6)
+
+
+
 def test_project_to_region_enforces_l1_and_l2_norm_budgets():
     # L2 budget on [0:2] with eps=0.5
     formula_l2 = "(||x[0:2] - x_orig[0:2]||_inf <= 1.0) ∧ (||x[0:2] - x_orig[0:2]||_2 <= 0.5)"

@@ -194,20 +194,15 @@ This is additive and does not change the field contract.
 `K = 4` for `task4_6` and `task4_8`.
 No divergence here.
 
-## 5. Assumptions Carried From the Map
+## 5. Categorical and Budget Guarantees
 
-These assumptions hold for all 10 graded specs.
-They are not enforced by `build_batch_region`.
+`build_batch_region` and `project_to_region` enforce these categorical and norm invariants:
 
-- A categorical block is either fully pinned or fully free.
-  The current specs never pin a partial block.
-- Absolute thresholds target continuous features.
-  Free categorical blocks therefore span the full probability simplex.
+- Every categorical block is tightened to the hull of its valid one-hot vertices in `[x_lb, x_ub]`.
+  If a partial pin or threshold leaves no valid one-hot vertex in a branch, `feasible[b, k]` is `False`.
+- `project_to_region` restricts both simplex projection and one-hot snapping to the valid one-hot vertices of each block.
 - Norm budgets never touch categorical indices.
-  `compile_region` already rejects that case.
-
-If a future spec breaks one of these assumptions, Lane 1 must be extended.
-Do not work around it in Lane 2.
+  `compile_region` rejects that case.
 
 ## 6. Verification and Timing
 

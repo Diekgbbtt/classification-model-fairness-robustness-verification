@@ -148,6 +148,33 @@ def build_batch_region(
     # Collapse numerical noise when pinned bounds match within float32 tolerance
     x_lb = torch.minimum(x_lb, x_ub)
 
+    for block in cat_blocks:
+        idx = list(block)
+        lb_b = x_lb[:, :, idx]
+        ub_b = x_ub[:, :, idx]
+        must_be_one = lb_b > 1e-7
+        can_be_one = (ub_b >= 1.0 - 1e-7) & (lb_b <= 1.0 + 1e-7)
+        can_be_zero = (lb_b <= 1e-7) & (ub_b >= -1e-7)
+        n_forced_one = must_be_one.sum(dim=-1, keepdim=True)
+        all_can_be_zero = can_be_zero.all(dim=-1, keepdim=True)
+        other_can_be_zero = (can_be_zero | must_be_one).all(dim=-1, keepdim=True)
+        valid_onehot = can_be_one & (
+            ((n_forced_one == 0) & all_can_be_zero)
+            | ((n_forced_one == 1) & must_be_one & other_can_be_zero)
+        )
+        valid_count = valid_onehot.sum(dim=-1, keepdim=True)
+        feasible = feasible & (valid_count.squeeze(-1) > 0)
+        x_lb[:, :, idx] = torch.where(
+            (valid_count == 1) & valid_onehot,
+            torch.ones_like(lb_b),
+            torch.zeros_like(lb_b),
+        )
+        x_ub[:, :, idx] = torch.where(
+            valid_onehot,
+            torch.ones_like(ub_b),
+            torch.zeros_like(ub_b),
+        )
+
     for k, budgets in enumerate(budgets_per_branch):
         if not budgets:
             continue
@@ -262,10 +289,24 @@ def project_to_region(
         for block in blocks:
             idx = list(block)
             raw_slice = x_cand[:, k, idx]
+            active_cat = region.x_ub[:, k, idx] > 0.5
+            safe_active = torch.where(
+                active_cat.any(dim=-1, keepdim=True),
+                active_cat,
+                torch.ones_like(active_cat),
+            )
             if snap_categoricals:
-                best = raw_slice.argmax(dim=-1, keepdim=True)
+                masked_raw = torch.where(
+                    safe_active,
+                    raw_slice.clamp(min=torch.finfo(raw_slice.dtype).min),
+                    torch.full_like(raw_slice, -math.inf),
+                )
+                best = masked_raw.argmax(dim=-1, keepdim=True)
                 snapped = torch.zeros_like(raw_slice).scatter_(-1, best, 1.0)
                 out[:, k, idx] = snapped
             else:
-                out[:, k, idx] = _project_simplex(raw_slice, s=1.0)
+                v_min = raw_slice.masked_fill(~safe_active, math.inf).amin(dim=-1, keepdim=True) - 2.0
+                v_work = torch.where(safe_active, raw_slice, v_min)
+                proj = _project_simplex(v_work, s=1.0)
+                out[:, k, idx] = torch.where(safe_active, proj, torch.zeros_like(proj))
     return torch.clamp(out, region.x_lb, region.x_ub)
