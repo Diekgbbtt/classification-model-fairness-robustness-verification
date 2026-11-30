@@ -148,6 +148,19 @@ def build_batch_region(
     # Collapse numerical noise when pinned bounds match within float32 tolerance
     x_lb = torch.minimum(x_lb, x_ub)
 
+    for k, budgets in enumerate(budgets_per_branch):
+        if not budgets:
+            continue
+        x_closest_k = torch.clamp(X, x_lb[:, k, :], x_ub[:, k, :])
+        for b in budgets:
+            idx = list(b.indices)
+            d_base = x_closest_k[:, idx] - X[:, idx]
+            if b.p == 1.0:
+                dist = d_base.abs().sum(dim=-1)
+            else:
+                dist = torch.linalg.vector_norm(d_base, ord=2, dim=-1)
+            feasible[:, k] = feasible[:, k] & (dist <= b.epsilon + 1e-7)
+
     if not torch.all(feasible):
         infeasible_mask = (~feasible).unsqueeze(-1).expand_as(x_lb)
         x_orig_broad = x_exp.expand_as(x_lb)
@@ -164,25 +177,27 @@ def build_batch_region(
     )
 
 
-def _project_simplex(v: torch.Tensor, s: float = 1.0) -> torch.Tensor:
-    """Euclidean projection of last dimension onto the probability simplex of radius s."""
+def _project_simplex(v: torch.Tensor, s: float | torch.Tensor = 1.0) -> torch.Tensor:
+    """Euclidean projection of last dimension onto the simplex of radius s."""
     u, _ = torch.sort(v, dim=-1, descending=True)
     cssv = torch.cumsum(u, dim=-1) - s
     ind = torch.arange(1, v.shape[-1] + 1, device=v.device, dtype=v.dtype)
     cond = u - cssv / ind > 0
-    rho = cond.to(torch.int64).sum(dim=-1, keepdim=True)
+    rho = cond.to(torch.int64).sum(dim=-1, keepdim=True).clamp(min=1)
     theta = torch.gather(cssv, -1, rho - 1) / rho.to(v.dtype)
     return torch.clamp(v - theta, min=0.0)
 
 
-def _project_l1_ball(delta: torch.Tensor, eps: float) -> torch.Tensor:
-    if eps <= 0.0:
+def _project_l1_ball(delta: torch.Tensor, eps: float | torch.Tensor) -> torch.Tensor:
+    if isinstance(eps, (int, float)) and eps <= 0.0:
         return torch.zeros_like(delta)
     abs_d = delta.abs()
     exceed = abs_d.sum(dim=-1, keepdim=True) > eps
     if not torch.any(exceed):
         return delta
     projected_mag = _project_simplex(abs_d, s=eps)
+    if isinstance(eps, torch.Tensor):
+        projected_mag = torch.where(eps > 0.0, projected_mag, torch.zeros_like(projected_mag))
     return torch.where(exceed, delta.sign() * projected_mag, delta)
 
 
@@ -212,6 +227,36 @@ def project_to_region(
             out[:, k, idx] = orig_slice + delta
 
     out = torch.clamp(out, region.x_lb, region.x_ub)
+
+    for k, budgets in enumerate(region.budgets):
+        if not budgets:
+            continue
+        x_closest_k = torch.clamp(region.x_orig, region.x_lb[:, k, :], region.x_ub[:, k, :])
+        for b in budgets:
+            idx = list(b.indices)
+            orig_slice = region.x_orig[:, idx]
+            closest_slice = x_closest_k[:, idx]
+            d_base = closest_slice - orig_slice
+            d_free = out[:, k, idx] - closest_slice
+            if b.p == 1.0:
+                base_l1 = d_base.abs().sum(dim=-1, keepdim=True)
+                rem_eps = torch.clamp(b.epsilon - base_l1, min=0.0)
+                out[:, k, idx] = closest_slice + _project_l1_ball(d_free, rem_eps)
+            else:
+                total_d = out[:, k, idx] - orig_slice
+                exceed = torch.linalg.vector_norm(total_d, ord=2, dim=-1, keepdim=True) > b.epsilon
+                if torch.any(exceed):
+                    a = (d_free * d_free).sum(dim=-1, keepdim=True)
+                    half_b = (d_base * d_free).sum(dim=-1, keepdim=True)
+                    c = (d_base * d_base).sum(dim=-1, keepdim=True) - b.epsilon * b.epsilon
+                    disc = torch.clamp(half_b * half_b - a * c, min=0.0)
+                    alpha = torch.clamp(
+                        (-half_b + torch.sqrt(disc)) / a.clamp(min=1e-12),
+                        min=0.0,
+                        max=1.0,
+                    )
+                    scaled = closest_slice + alpha * d_free
+                    out[:, k, idx] = torch.where(exceed, scaled, out[:, k, idx])
 
     for k, blocks in enumerate(region.free_cat_blocks):
         for block in blocks:

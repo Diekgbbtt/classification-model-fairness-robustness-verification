@@ -192,6 +192,46 @@ def test_project_to_region_enforces_l1_and_l2_norm_budgets():
     )
 
 
+def test_threshold_branch_with_l1_and_l2_budgets_feasibility_and_projection():
+    from project_code.utils.formula_parsing import parse as parse_formula
+    from project_code.utils.point_check import formula_holds
+
+    # Branch 0: x[0] >= 0.4 and x[1] >= 0.4 -> closest point to (0,0) is (0.4, 0.4), L2 = 0.5657 > 0.5 (infeasible)
+    # Branch 1: x[0] >= 0.3 and x[1] <= 0.3 -> closest point to (0,0) is (0.3, 0.0), L2 = 0.3 <= 0.5 (feasible)
+    formula_l2 = (
+        "(||x[0:2] - x_orig[0:2]||_inf <= 1.0) ∧ ("
+        "(x[0] >= 0.4 ∧ x[1] >= 0.4 ∧ ||x[0:2] - x_orig[0:2]||_2 <= 0.5) "
+        "∨ (x[0] >= 0.3 ∧ x[1] <= 0.3 ∧ ||x[0:2] - x_orig[0:2]||_2 <= 0.5)"
+        ")"
+    )
+    X = torch.tensor([[0.0, 0.0]], dtype=torch.float32)
+    region_l2 = build_batch_region(formula_l2, X, [0, 1], [])
+    assert torch.equal(region_l2.feasible, torch.tensor([[False, True]]))
+    assert torch.allclose(region_l2.x_lb[0, 0], X[0], atol=1e-6)
+    assert torch.allclose(region_l2.x_ub[0, 0], X[0], atol=1e-6)
+
+    # Candidate [0.1, 0.45] has L2 norm 0.461 <= 0.5 before box clamp, but clamping x[0] to 0.3 would push L2 > 0.5
+    cand_l2 = torch.tensor([[[0.45, 0.45], [0.1, 0.45]]], dtype=torch.float32)
+    proj_l2 = project_to_region(cand_l2, region_l2)
+    assert torch.all(proj_l2[0, 1] >= region_l2.x_lb[0, 1] - 1e-6)
+    assert torch.all(proj_l2[0, 1] <= region_l2.x_ub[0, 1] + 1e-6)
+    assert float(torch.linalg.vector_norm(proj_l2[0, 1] - X[0], ord=2)) <= 0.5 + 1e-6
+    assert formula_holds(parse_formula(formula_l2), tuple(proj_l2[0, 1].tolist()), (0.0, 0.0))
+
+    # L1 budget with threshold x[0] >= 0.3: candidate [0.1, 0.35] must clamp x[0]=0.3 and cap x[1]=0.2
+    formula_l1 = (
+        "(||x[0:2] - x_orig[0:2]||_inf <= 1.0) ∧ "
+        "(x[0] >= 0.3 ∧ ||x[0:2] - x_orig[0:2]||_1 <= 0.5)"
+    )
+    region_l1 = build_batch_region(formula_l1, X, [0, 1], [])
+    assert torch.equal(region_l1.feasible, torch.tensor([[True]]))
+    cand_l1 = torch.tensor([[[0.1, 0.35]]], dtype=torch.float32)
+    proj_l1 = project_to_region(cand_l1, region_l1)
+    assert torch.allclose(proj_l1, torch.tensor([[[0.3, 0.2]]], dtype=torch.float32), atol=1e-6)
+    assert formula_holds(parse_formula(formula_l1), tuple(proj_l1[0, 0].tolist()), (0.0, 0.0))
+
+
+
 @pytest.mark.parametrize(
     "spec_name,expected_k",
     [
