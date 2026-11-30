@@ -6,6 +6,7 @@ import gurobipy as gp
 import torch
 import torch.nn as nn
 import numpy as np
+import time
 
 from .encoder.network import encode_network
 from .encoder.output.protocol import TargetBox, Verdict, verify_box
@@ -255,28 +256,59 @@ def task4(
 
     for param in classifier.parameters():
         param.requires_grad_(False)
-    network = nn.Sequential(*base_model, *classifier)
 
     X = torch.tensor(X, dtype=torch.float32)
     y = torch.tensor(y).long()
-    optimizer = torch.optim.Adam(base_model.parameters(), lr=1e-3)
 
-    for epoch in range(10):
-        for batch in torch.randperm(len(X)).split(128):
-            x_batch = X[batch]
-            y_batch = y[batch]
-            region = build_batch_region(formula, x_batch, continuous_features, categorical_features)
-            x_adv = pgd_attack(network, x_batch, y_batch, region)
+    region = build_batch_region(formula, X, continuous_features, categorical_features)
+    # hold back 20% of the data 
+    order = torch.randperm(len(X))
+    val = order[: len(X) // 5]
+    train = order[len(X) // 5 :]
 
-            clean_loss = F.cross_entropy(network(x_batch), y_batch)
-            adv_loss = F.cross_entropy(network(x_adv), y_batch)
-            loss = 0.5 * clean_loss + 0.5 * adv_loss
+    start = time.time()
+    best_model = base_model
+    best_score = -float("inf")
+    for adv_weight in [0.2, 0.3, 0.15, 0.1, 0.5]:
+        if time.time() - start > 0.6 * spec.general_info.time:
+            break
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+        encoder = get_network(
+            spec.input.encoder_descriptor,
+            in_dim=input_dim,
+            num_class=50,
+            weight_path="",
+            device=DEVICE,
+            train=True,
+        )
+        network = nn.Sequential(*encoder, *classifier)
+        optimizer = torch.optim.Adam(encoder.parameters(), lr=1e-3)
 
-    return base_model
+        for epoch in range(30):
+            for batch in train[torch.randperm(len(train))].split(128):
+                x_batch = X[batch]
+                y_batch = y[batch]
+                x_adv = pgd_attack(network, x_batch, y_batch, region[batch])
+
+                clean_loss = F.cross_entropy(network(x_batch), y_batch)
+                adv_loss = F.cross_entropy(network(x_adv), y_batch)
+                loss = (1 - adv_weight) * clean_loss + adv_weight * adv_loss
+
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+
+        # how far is this encoder above both targets
+        x_adv = pgd_attack(network, X[val], y[val], region[val], steps=20)
+        with torch.no_grad():
+            clean_acc = (network(X[val]).argmax(1) == y[val]).float().mean().item()
+            adv_acc = (network(x_adv).argmax(1) == y[val]).float().mean().item()
+        score = min(clean_acc - target_accuracy_clean, adv_acc - target_accuracy_adv)
+        if score > best_score:
+            best_score = score
+            best_model = encoder
+
+    return best_model
 
 
 def main():
