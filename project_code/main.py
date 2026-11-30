@@ -6,6 +6,7 @@ import gurobipy as gp
 import torch
 import torch.nn as nn
 import numpy as np
+import time
 
 from .encoder.network import encode_network
 from .encoder.output.protocol import TargetBox, Verdict, verify_box
@@ -247,13 +248,29 @@ def backsubstitute(ops, lines, A, c, in_lb, in_ub, lower):
             skip_A = None
     A_pos, A_neg = A.clamp(min=0), A.clamp(max=0)
     if lower:
-        return A_pos @ in_lb + A_neg @ in_ub + c
-    return A_pos @ in_ub + A_neg @ in_lb + c
+        return A_pos @ in_lb + A_neg @ in_ub + c, A
+    return A_pos @ in_ub + A_neg @ in_lb + c, A
 
+def deeppoly(ops, in_lb, in_ub):
+    lines = {}
+    for i, op in enumerate(ops):
+        if op[0] in ("relu", "gelu"):
+            n = [s for s in ops[:i] if s[0] == "linear"][-1][1].shape[0]
+            eye = torch.eye(n, dtype=torch.float64)
+            zero = torch.zeros(n, dtype=torch.float64)
+            lb, _ = backsubstitute(ops[:i], lines, eye, zero, in_lb, in_ub, lower=True)
+            ub, _ = backsubstitute(ops[:i], lines, eye, zero, in_lb, in_ub, lower=False)
+            lines[i] = relu_lines(lb, ub) if op[0] == "relu" else gelu_lines(lb, ub)
+
+    bound, A = backsubstitute(ops, lines, torch.ones(1, 1, dtype=torch.float64), torch.zeros(1, dtype=torch.float64),
+                              in_lb, in_ub, lower=True)
+    return bound.item(), A[0]                         
 
 def task2(
     spec: Task2,
 ) -> bool:
+     
+    start = time.time()
     in_dim = spec.input.latent_dim
     latent_lb = torch.tensor(spec.input.box_lower, dtype=torch.float32, device=DEVICE)
     latent_ub = torch.tensor(spec.input.box_upper, dtype=torch.float32, device=DEVICE)
@@ -291,20 +308,34 @@ def task2(
         ops = flatten(list(classifier)[:-1])
         ops.append(("linear", weight.unsqueeze(0), bias.unsqueeze(0)))  
     
-        lines = {}
-        for i, op in enumerate(ops):
-            if op[0] in ("relu", "gelu"):
-                n = [s for s in ops[:i] if s[0] == "linear"][-1][1].shape[0]  
-                eye = torch.eye(n, dtype=torch.float64)
-                zero = torch.zeros(n, dtype=torch.float64)
-                lb = backsubstitute(ops[:i], lines, eye, zero, latent_lb.double(), latent_ub.double(), lower=True)
-                ub = backsubstitute(ops[:i], lines, eye, zero, latent_lb.double(), latent_ub.double(), lower=False)
-                lines[i] = relu_lines(lb, ub) if op[0] == "relu" else gelu_lines(lb, ub)
+        time_left = 0.8 * spec.general_info.time - (time.time() - start)
 
-        lower_bound = backsubstitute(ops, lines, torch.ones(1, 1, dtype=torch.float64), torch.zeros(1, dtype=torch.float64), 
-                                     latent_lb.double(), latent_ub.double(), lower=True).item()
-
-    return lower_bound > 1e-6
+        boxes = [(latent_lb.double(), latent_ub.double())]
+        while boxes:
+            if time.time() - start > time_left:
+                return False
+            lb, ub = boxes.pop()
+            bound, A = deeppoly(ops, lb, ub)
+            if bound > 1e-6:
+                continue                    
+    
+            # the corner where the DeepPoly bound is smallest 
+            corner = torch.where(A > 0, lb, ub).float()
+            out = classifier(corner.unsqueeze(0))[0]
+            if out[center_label] <= out[1 - center_label]:
+                return False
+    
+            # split the coordinate that contributes most to the looseness
+            j = int(torch.argmax((ub - lb) * A.abs()))
+            mid = (lb[j] + ub[j]) / 2
+            left_ub = ub.clone()
+            left_ub[j] = mid
+            right_lb = lb.clone()
+            right_lb[j] = mid
+            boxes.append((lb, left_ub))
+            boxes.append((right_lb, ub))
+        
+    return True
     
 
 
