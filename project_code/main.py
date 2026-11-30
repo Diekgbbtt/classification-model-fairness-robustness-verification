@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import time
+import math
 
 from .encoder.network import encode_network
 from .encoder.output.protocol import TargetBox, Verdict, verify_box
@@ -189,36 +190,137 @@ def task3(
     return verify_label(network, label, lb, ub, 0.8 * spec.general_info.time)
 
 
-def pgd_attack(network, X, y, region, steps=5):
+def search_categoricals(network, x, y, region, grad, top):
+    # for every branch and every free categorical block, we try the allowed categories with
+    # everything else fixed and keep the one with the highest loss.
+    for k, blocks in enumerate(region.free_cat_blocks):
+        for block in blocks:
+            idx = list(block)
+            n = len(idx)
+            allowed = region.x_ub[:, k, idx] > 0.5
+            if top is not None and top + 1 < n:
+                short = grad[:, k, idx].masked_fill(~allowed, -float("inf")).topk(top, dim=1).indices
+                options = torch.cat([short, x[:, k, idx].argmax(1, keepdim=True)], dim=1)
+            else:
+                options = torch.arange(n).expand(len(x), n)
+            n_options = options.shape[1]
+            candidates = x[:, k].unsqueeze(1).repeat(1, n_options, 1)
+            candidates[:, :, idx] = F.one_hot(options, n).to(x.dtype)
+            with torch.no_grad():
+                losses = F.cross_entropy(network(candidates.flatten(0, 1)), y.repeat_interleave(n_options), reduction="none")
+            losses = losses.view(len(x), n_options).masked_fill(~allowed.gather(1, options), -float("inf"))
+            best = options.gather(1, losses.argmax(1, keepdim=True)).squeeze(1)
+            x[:, k, idx] = F.one_hot(best, n).to(x.dtype)
+    return x
+
+
+def pgd_attack(network, X, y, region, steps=5, restarts=1, search_every=None, top=None):
     lb = region.x_lb
     ub = region.x_ub
-    step_size = 1.25 * (ub - lb) / steps
-
     n_branches = lb.shape[1]
     y_branches = y.repeat_interleave(n_branches)
+    has_categoricals = any(len(blocks) > 0 for blocks in region.free_cat_blocks)
+    search_every = search_every or steps
 
-    # random start
-    x_adv = lb + torch.rand_like(lb) * (ub - lb)
-    x_adv = project_to_region(x_adv, region)
-    for i in range(steps):
-        x_adv.requires_grad_(True)
-        loss = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches)
-        (grad,) = torch.autograd.grad(loss, x_adv)
-        x_adv = x_adv.detach() + step_size * grad.sign()
-        x_adv = project_to_region(x_adv, region, snap_categoricals=(i == steps - 1))
+    # gradient steps only move the continuous features, the free categorical blocks are searched
+    step_size = 1.25 * (ub - lb) / steps
+    for k, blocks in enumerate(region.free_cat_blocks):
+        for block in blocks:
+            step_size[:, k, list(block)] = 0.0
 
-    # keep the branch with the highest loss 
-    with torch.no_grad():
-        losses = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches, reduction="none")
-    losses = losses.reshape(len(X), n_branches)
-    losses = losses.masked_fill(~region.feasible, -float("inf"))
-    worst = x_adv[torch.arange(len(X)), losses.argmax(dim=1)]
+    worst = None
+    worst_loss = None
+    for _ in range(restarts):
+        # random start, with the categorical blocks at their original category
+        x_adv = lb + torch.rand_like(lb) * (ub - lb)
+        for k, blocks in enumerate(region.free_cat_blocks):
+            for block in blocks:
+                idx = list(block)
+                x_adv[:, k, idx] = X[:, idx] + 0.5 * (ub[:, k, idx] > 0.5)
+        x_adv = project_to_region(x_adv, region, snap_categoricals=True)
+
+        for i in range(steps):
+            x_adv.requires_grad_(True)
+            loss = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches)
+            (grad,) = torch.autograd.grad(loss, x_adv)
+            x_adv = x_adv.detach()
+            if has_categoricals and i % search_every == 0:
+                x_adv = search_categoricals(network, x_adv, y, region, grad, top)
+            x_adv = x_adv + step_size * grad.sign()
+            x_adv = project_to_region(x_adv, region, snap_categoricals=True)
+        if has_categoricals:
+            x_adv.requires_grad_(True)
+            loss = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches)
+            (grad,) = torch.autograd.grad(loss, x_adv)
+            x_adv = search_categoricals(network, x_adv.detach(), y, region, grad, top)
+
+        # keep the branch with the highest loss
+        with torch.no_grad():
+            losses = F.cross_entropy(network(x_adv.flatten(0, 1)), y_branches, reduction="none")
+        losses = losses.reshape(len(X), n_branches)
+        losses = losses.masked_fill(~region.feasible, -float("inf"))
+        branch_loss = losses.max(dim=1)
+        candidate = x_adv[torch.arange(len(X)), branch_loss.indices]
+
+        # keep the restart with the highest loss
+        if worst is None:
+            worst = candidate
+            worst_loss = branch_loss.values
+        else:
+            better = branch_loss.values > worst_loss
+            worst = torch.where(better[:, None], candidate, worst)
+            worst_loss = torch.where(better, branch_loss.values, worst_loss)
 
     return worst
+
+
+def train_encoder(spec, classifier, X, y, region, adv_weight, keep, deadline):
+    encoder = get_network(
+        spec.input.encoder_descriptor,
+        in_dim=spec.input.total_num_features,
+        num_class=50,
+        weight_path="",
+        device=DEVICE,
+        train=True,
+    )
+    network = nn.Sequential(*encoder, *classifier)
+    optimizer = torch.optim.Adam(encoder.parameters(), lr=1e-3)
+
+    for epoch in range(30):
+        for batch in torch.randperm(len(X)).split(128):
+            x_batch = X[batch]
+            y_batch = y[batch]
+            x_adv = pgd_attack(network, x_batch, y_batch, region[batch], top=2)
+
+            clean_loss = F.cross_entropy(network(x_batch), y_batch)
+            adv_losses = F.cross_entropy(network(x_adv), y_batch, reduction="none")
+            # the adversarial loss only counts the part of the batch that is easiest to keep robust
+            n_keep = max(1, round(keep * len(batch)))
+            adv_loss = adv_losses.topk(n_keep, largest=False).values.mean()
+            loss = (1 - adv_weight) * clean_loss + adv_weight * adv_loss
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        if time.time() > deadline:
+            break
+
+    return encoder
+
+
+def target_score(clean_margin, adv_margin):
+    # log of the chance that both targets are met, if each margin is uncertain by about 2 points
+    def phi(z):
+        return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+    return math.log(max(phi(clean_margin / 0.02), 1e-12)) + math.log(max(phi(adv_margin / 0.02), 1e-12))
+
 
 def task4(
     spec: Task4,
 ) -> nn.Module:
+    start = time.time()
     input_dim = spec.input.total_num_features
     continuous_features = spec.input.continuous_features
     categorical_features = spec.input.categorical_features
@@ -261,52 +363,54 @@ def task4(
     y = torch.tensor(y).long()
 
     region = build_batch_region(formula, X, continuous_features, categorical_features)
-    # hold back 20% of the data 
+    # hold back 20% of the data
     order = torch.randperm(len(X))
-    val = order[: len(X) // 5]
-    train = order[len(X) // 5 :]
+    n_val = int(len(X) * 0.2)
+    val = order[:n_val]
+    train = order[n_val:]
 
-    start = time.time()
+    # the time fractions and the settings below were chosen from experiments on the given test cases
+    time_limit = spec.general_info.time
+    deadline = start + 0.85 * time_limit
+
+    # (adversarial weight, part of each batch that gets the adversarial loss)
+    settings = [
+        (0.5, target_accuracy_adv - 0.03),
+        (0.5, 1.0),
+        (0.5, target_accuracy_adv + 0.02),
+        (0.3, 1.0),
+        (0.5, target_accuracy_adv + 0.08),
+    ]
+
     best_model = base_model
     best_score = -float("inf")
-    for adv_weight in [0.2, 0.3, 0.15, 0.1, 0.5]:
-        if time.time() - start > 0.6 * spec.general_info.time:
+    best_setting = None
+    fit_time = 0.0
+    for adv_weight, keep in settings:
+        keep = min(1.0, keep)
+        # leave room for this training and for the final training on all the data
+        if best_setting is not None and time.time() - start + 2.35 * fit_time > 0.6 * time_limit:
             break
 
-        encoder = get_network(
-            spec.input.encoder_descriptor,
-            in_dim=input_dim,
-            num_class=50,
-            weight_path="",
-            device=DEVICE,
-            train=True,
-        )
+        fit_start = time.time()
+        encoder = train_encoder(spec, classifier, X[train], y[train], region[train], adv_weight, keep, deadline)
+        fit_time = max(fit_time, time.time() - fit_start)
         network = nn.Sequential(*encoder, *classifier)
-        optimizer = torch.optim.Adam(encoder.parameters(), lr=1e-3)
-
-        for epoch in range(30):
-            for batch in train[torch.randperm(len(train))].split(128):
-                x_batch = X[batch]
-                y_batch = y[batch]
-                x_adv = pgd_attack(network, x_batch, y_batch, region[batch])
-
-                clean_loss = F.cross_entropy(network(x_batch), y_batch)
-                adv_loss = F.cross_entropy(network(x_adv), y_batch)
-                loss = (1 - adv_weight) * clean_loss + adv_weight * adv_loss
-
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
 
         # how far is this encoder above both targets
-        x_adv = pgd_attack(network, X[val], y[val], region[val], steps=20)
+        x_adv = pgd_attack(network, X[val], y[val], region[val], steps=20, restarts=2, search_every=5)
         with torch.no_grad():
             clean_acc = (network(X[val]).argmax(1) == y[val]).float().mean().item()
             adv_acc = (network(x_adv).argmax(1) == y[val]).float().mean().item()
-        score = min(clean_acc - target_accuracy_clean, adv_acc - target_accuracy_adv)
+        score = target_score(clean_acc - target_accuracy_clean, adv_acc - target_accuracy_adv)
         if score > best_score:
             best_score = score
             best_model = encoder
+            best_setting = (adv_weight, keep)
+
+    # train again on all the data with the best setting, if there is time left
+    if time.time() - start + 1.35 * fit_time < 0.8 * time_limit:
+        best_model = train_encoder(spec, classifier, X, y, region, best_setting[0], best_setting[1], deadline)
 
     return best_model
 
